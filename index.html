@@ -1,5 +1,6 @@
 <!doctype html>
 <!-- GENERATED FILE. Do not edit: change the files in src/ and run "npm run build". See AGENTS.md. -->
+
 <html lang="en" class="boot">
   <head>
     <meta charset="utf-8" />
@@ -79132,13 +79133,15 @@ html.os-darwin.native-menu #menubar .mproj {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
       throw new Error("This browser cannot record audio input.");
     const id = capDevId(k2);
+    if (k2.startsWith("d:") && !id) throw new Error("Select the exact MC-707 audio input before metering.");
+    const stereo = k2.startsWith("d:") && rtMulti() && RT_KEYS.filter((r) => rtCap(r) === k2).every((r) => rtGet(r).pair === 0);
     const audio = {
       echoCancellation: false,
       noiseSuppression: false,
       autoGainControl: false,
-      channelCount: { ideal: 20 }
+      channelCount: stereo ? { exact: 2 } : { ideal: 20 }
     };
-    if (id) audio.deviceId = { ideal: id };
+    if (id) audio.deviceId = { exact: id };
     let stream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio });
@@ -79146,12 +79149,20 @@ html.os-darwin.native-menu #menubar .mproj {
       throw new Error(permMsg(e));
     }
     let tr = stream.getAudioTracks()[0];
-    if ((k2 === "stem" || k2.startsWith("d:") || audMode() === "mc707" && AUD.mixFrom !== "other") && (tr.getSettings().channelCount || 2) <= 2) {
+    const verifyInput = (s, t) => {
+      if (id && id !== "default" && t.getSettings().deviceId !== id) {
+        s.getTracks().forEach((track) => track.stop());
+        throw new Error("The opened audio input does not match the selected device.");
+      }
+    };
+    verifyInput(stream, tr);
+    if (!stereo && (k2 === "stem" || k2.startsWith("d:") || audMode() === "mc707" && AUD.mixFrom !== "other") && (tr.getSettings().channelCount || 2) <= 2) {
       for (const n of [20, 18, 16, 12, 10, 8, 6, 4]) {
         try {
           const s2 = await navigator.mediaDevices.getUserMedia({
             audio: { ...audio, channelCount: { exact: n } }
           });
+          verifyInput(s2, s2.getAudioTracks()[0]);
           if ((s2.getAudioTracks()[0].getSettings().channelCount || 2) > 2) {
             stream.getTracks().forEach((t) => t.stop());
             stream = s2;
@@ -79252,6 +79263,7 @@ html.os-darwin.native-menu #menubar .mproj {
     capDetach();
     Object.keys(AUDREC.caps).forEach(capClose);
   }
+  var routeSignalIsolated = (target, competitors) => target > Math.pow(10, -48 / 20) && competitors.every((v) => target >= 2 * v);
   var RT_KEYS = ["mix", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "ext"];
   var rtDefPair = (k2) => k2 === "mix" ? 0 : k2 === "ext" ? 9 : AUD.stemPairs[+k2.slice(1)] >= 0 ? AUD.stemPairs[+k2.slice(1)] : +k2.slice(1) + 1;
   var rtLabel = (k2) => k2 === "mix" ? "Mix" : k2 === "ext" ? "Ext In" : +k2.slice(1) + 1 + ". " + S.tracks[+k2.slice(1)].name;
@@ -79613,6 +79625,7 @@ html.os-darwin.native-menu #menubar .mproj {
       AUDREC.metering = true;
       AUDREC.err = "";
     } catch (e) {
+      capCloseAll();
       AUDREC.err = e.message || String(e);
     }
     renderAudio();
@@ -79628,6 +79641,7 @@ html.os-darwin.native-menu #menubar .mproj {
       return;
     }
     if (!AUDREC.metering) await audMeterStart();
+    if (!AUDREC.metering) return;
     for (const d of rtMcDevs()) {
       const k2 = "d:" + d.deviceId;
       try {
@@ -79646,6 +79660,13 @@ html.os-darwin.native-menu #menubar .mproj {
     renderAudio();
     for (let i = 0; i < 8 && AUDREC.checking; i++) {
       if (!devOn(i)) continue;
+      const quiet = () => S.tracks.every((_, j) => {
+        if (!devOn(j)) return true;
+        const c = AUDREC.caps[rtCap("t" + j)], p = rtGet("t" + j).pair * 2;
+        return !c || Math.max(c.peaks[p] || 0, c.peaks[p + 1] || 0) < Math.pow(10, -48 / 20);
+      });
+      for (let elapsed = 0; !quiet() && elapsed < 4e3 && AUDREC.checking; elapsed += 100) await sleep(100);
+      if (!AUDREC.checking) break;
       caps.forEach((c) => c.max = []);
       hooks.testNote(i);
       await sleep(750);
@@ -79661,8 +79682,8 @@ html.os-darwin.native-menu #menubar .mproj {
           }
         }
       });
-      const ok = dbOf(lv(wc, want.pair)) > -48, hit2 = dbOf(bv) > -48;
-      AUDREC.check[i] = { ok, db: dbOf(lv(wc, want.pair)), found: hit2 && !ok ? best : null, silent: !hit2 };
+      const target = lv(wc, want.pair), other = S.tracks.flatMap((_, j) => j !== i && devOn(j) ? [lv(AUDREC.caps[rtCap("t" + j)], rtGet("t" + j).pair)] : []), ok = routeSignalIsolated(target, other), hit2 = dbOf(bv) > -48, ambiguous = dbOf(target) > -48 && !ok;
+      AUDREC.check[i] = { ok, db: dbOf(target), found: hit2 && !ok && !ambiguous ? best : null, silent: !hit2, ambiguous };
       renderAudio();
     }
     AUDREC.checking = false;
@@ -79720,9 +79741,9 @@ html.os-darwin.native-menu #menubar .mproj {
           {
             class: "sigchip " + (ck2.ok ? "ok" : "bad"),
             id: "sigS" + idx,
-            title: ck2.ok ? "This track arrives on the right channels" : "No sound arrived here"
+            title: ck2.ok ? "Track is isolated on the selected input" : ck2.ambiguous ? "Other tracks have comparable signal; isolation is not verified" : "No sound arrived here"
           },
-          ck2.ok ? "✔ OK" : ck2.found ? "Found on " + fname(ck2.found) : "✖ Silent"
+          ck2.ok ? "✔ OK" : ck2.ambiguous ? "Ambiguous" : ck2.found ? "Found on " + fname(ck2.found) : "✖ Silent"
         );
       const fix = ck2 && !ck2.ok && ck2.found ? el(
         "button",
@@ -79733,7 +79754,7 @@ html.os-darwin.native-menu #menubar .mproj {
               dev: ck2.found.dev === AUD.stemDev ? "" : ck2.found.dev,
               pair: ck2.found.pair
             });
-            AUDREC.check[r.ti] = { ...ck2, ok: true, found: null };
+            delete AUDREC.check[r.ti];
             capCloseAll();
             AUDREC.metering = false;
             renderAudio();

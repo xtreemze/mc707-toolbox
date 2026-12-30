@@ -124,13 +124,15 @@ export async function capOpen(k) {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
     throw new Error('This browser cannot record audio input.');
   const id = capDevId(k);
+  if (k.startsWith('d:') && !id) throw new Error('Select the exact MC-707 audio input before metering.');
+  const stereo = k.startsWith('d:') && rtMulti() && RT_KEYS.filter(r => rtCap(r) === k).every(r => rtGet(r).pair === 0);
   const audio = {
     echoCancellation: false,
     noiseSuppression: false,
     autoGainControl: false,
-    channelCount: { ideal: 20 }
+    channelCount: stereo ? { exact: 2 } : { ideal: 20 }
   };
-  if (id) audio.deviceId = { ideal: id };
+  if (id) audio.deviceId = { exact: id };
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio });
@@ -138,7 +140,15 @@ export async function capOpen(k) {
     throw new Error(permMsg(e));
   }
   let tr = stream.getAudioTracks()[0];
+  const verifyInput = (s, t) => {
+    if (id && id !== 'default' && t.getSettings().deviceId !== id) {
+      s.getTracks().forEach(track => track.stop());
+      throw new Error('The opened audio input does not match the selected device.');
+    }
+  };
+  verifyInput(stream, tr);
   if (
+    !stereo &&
     (k === 'stem' || k.startsWith('d:') || (audMode() === 'mc707' && AUD.mixFrom !== 'other')) &&
     (tr.getSettings().channelCount || 2) <= 2
   ) {
@@ -148,6 +158,7 @@ export async function capOpen(k) {
         const s2 = await navigator.mediaDevices.getUserMedia({
           audio: { ...audio, channelCount: { exact: n } }
         });
+        verifyInput(s2, s2.getAudioTracks()[0]);
         if ((s2.getAudioTracks()[0].getSettings().channelCount || 2) > 2) {
           stream.getTracks().forEach(t => t.stop());
           stream = s2;
@@ -250,6 +261,8 @@ export function capCloseAll() {
    (Mix, Track 1 … Track 8) instead of one 20-channel input, so each track can pick its own input and channels.
    On Linux, Chromium only gets the first two of the 20 channels from PipeWire, so there the inputs are
    split into stereo pairs by PipeWire itself (scripts/linux/mc707-pipewire.sh) and picked the same way. ---- */
+// A level above threshold is not proof of isolation; competing track inputs must be at least 6 dB lower.
+export const routeSignalIsolated = (target, competitors) => target > Math.pow(10, -48 / 20) && competitors.every(v => target >= 2 * v);
 export const RT_KEYS = ['mix', 't0', 't1', 't2', 't3', 't4', 't5', 't6', 't7', 'ext'];
 export const rtDefPair = k =>
   k === 'mix' ? 0 : k === 'ext' ? 9 : AUD.stemPairs[+k.slice(1)] >= 0 ? AUD.stemPairs[+k.slice(1)] : +k.slice(1) + 1;

@@ -16,6 +16,7 @@ import {
   capDetach,
   capOpen,
   rtAutoMatch,
+  routeSignalIsolated,
   rtCap,
   rtGet,
   rtMcDevs,
@@ -103,6 +104,7 @@ async function audMeterStart() {
     AUDREC.metering = true;
     AUDREC.err = '';
   } catch (e) {
+    capCloseAll();
     AUDREC.err = e.message || String(e);
   }
   renderAudio();
@@ -119,6 +121,7 @@ async function audCheckRouting() {
     return;
   }
   if (!AUDREC.metering) await audMeterStart();
+  if (!AUDREC.metering) return;
   /* listen on every MC input at once, so a track is found wherever it arrives */
   for (const d of rtMcDevs()) {
     const k = 'd:' + d.deviceId;
@@ -139,6 +142,14 @@ async function audCheckRouting() {
   renderAudio();
   for (let i = 0; i < 8 && AUDREC.checking; i++) {
     if (!devOn(i)) continue;
+    // Avoid attributing a preceding tone's release or MFX tail to the next track.
+    const quiet = () => S.tracks.every((_, j) => {
+      if (!devOn(j)) return true;
+      const c = AUDREC.caps[rtCap('t' + j)], p = rtGet('t' + j).pair * 2;
+      return !c || Math.max(c.peaks[p] || 0, c.peaks[p + 1] || 0) < Math.pow(10, -48 / 20);
+    });
+    for (let elapsed = 0; !quiet() && elapsed < 4000 && AUDREC.checking; elapsed += 100) await sleep(100);
+    if (!AUDREC.checking) break;
     caps.forEach(c => (c.max = []));
     hooks.testNote(i);
     await sleep(750);
@@ -157,9 +168,11 @@ async function audCheckRouting() {
         }
       }
     });
-    const ok = dbOf(lv(wc, want.pair)) > -48,
-      hit = dbOf(bv) > -48;
-    AUDREC.check[i] = { ok, db: dbOf(lv(wc, want.pair)), found: hit && !ok ? best : null, silent: !hit };
+    const target = lv(wc, want.pair),
+      other = S.tracks.flatMap((_, j) => j !== i && devOn(j) ? [lv(AUDREC.caps[rtCap('t' + j)], rtGet('t' + j).pair)] : []),
+      ok = routeSignalIsolated(target, other),
+      hit = dbOf(bv) > -48, ambiguous = dbOf(target) > -48 && !ok;
+    AUDREC.check[i] = { ok, db: dbOf(target), found: hit && !ok && !ambiguous ? best : null, silent: !hit, ambiguous };
     renderAudio();
   }
   AUDREC.checking = false;
@@ -225,9 +238,9 @@ export function audioSignalCard() {
         {
           class: 'sigchip ' + (ck.ok ? 'ok' : 'bad'),
           id: 'sigS' + idx,
-          title: ck.ok ? 'This track arrives on the right channels' : 'No sound arrived here'
+          title: ck.ok ? 'Track is isolated on the selected input' : ck.ambiguous ? 'Other tracks have comparable signal; isolation is not verified' : 'No sound arrived here'
         },
-        ck.ok ? '✔ OK' : ck.found ? 'Found on ' + fname(ck.found) : '✖ Silent'
+        ck.ok ? '✔ OK' : ck.ambiguous ? 'Ambiguous' : ck.found ? 'Found on ' + fname(ck.found) : '✖ Silent'
       );
     const fix =
       ck && !ck.ok && ck.found
@@ -240,7 +253,7 @@ export function audioSignalCard() {
                   dev: ck.found.dev === AUD.stemDev ? '' : ck.found.dev,
                   pair: ck.found.pair
                 });
-                AUDREC.check[r.ti] = { ...ck, ok: true, found: null };
+                delete AUDREC.check[r.ti];
                 capCloseAll();
                 AUDREC.metering = false;
                 renderAudio();
