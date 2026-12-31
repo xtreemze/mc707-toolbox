@@ -46,7 +46,7 @@ window.__out=[];
     if(!data.length)return;
     /* window.__zcOdd: the reply carries an address of its own (an area whose reply form is not known) */
     const pkt=(l,data)=>{const a=window.__zcOdd?[1,2,3,4]:[(l>>>24)&127,(l>>>16)&127,(l>>>8)&127,l&127],body=[...a,...data];
-      const cs=(128-(body.reduce((x,y)=>x+y,0)&127))&127; return [0xf0,0x41,0x10,0,0,0,b[6],0x12,...body,cs,0xf7];};
+      const cs=(128-(body.reduce((x,y)=>x+y,0)&127))&127; return [0xf0,0x41,0x10,0,0,0,b[6],0x12,...body,window.__zcBadChecksum?(cs+1)&127:cs,0xf7];};
     /* window.__zcReal: answer like the real MC-707 does (seen in a dump): a reply that crosses a 128-byte
        block boundary comes in two packets, and a late stray copy of the last packet follows */
     if(window.__zcReal){

@@ -1,6 +1,5 @@
 <!doctype html>
 <!-- GENERATED FILE. Do not edit: change the files in src/ and run "npm run build". See AGENTS.md. -->
-
 <html lang="en" class="boot">
   <head>
     <meta charset="utf-8" />
@@ -37291,6 +37290,7 @@ html.os-darwin.native-menu #menubar .mproj {
     q: /* @__PURE__ */ new Map(),
     timer: 0,
     sent: 0,
+    writeEpoch: 0,
     wait: null,
     onState: null,
     log: [],
@@ -37356,6 +37356,7 @@ html.os-darwin.native-menu #menubar .mproj {
   function zxWrite(l, data) {
     const b = bankBTrack(l);
     if (b >= 0 && !ZX.bankOk.has(b)) return;
+    ZX.writeEpoch++;
     ZX.q.delete(l);
     ZX.q.set(l, data);
     if (!ZX.timer) ZX.timer = setTimeout(pump, 0);
@@ -37410,6 +37411,10 @@ html.os-darwin.native-menu #menubar .mproj {
     if (d[1] === 126 && d[3] === 6 && d[4] === 2 && w.kind === "id") return w.done([...d]);
     if (d[1] !== 65 || d[7] !== 18 || w.kind !== "rq") return;
     if (!MODELS.includes(d[6])) return;
+    if (w.verified && (d.length < 15 || d[d.length - 1] !== 247 || d[2] !== w.dev || d[3] !== 0 || d[4] !== 0 || d[5] !== 0 || d[6] !== w.model || d.slice(8, -1).some((b) => b > 127) || checksum([...d.slice(8, -1)]) !== 0 || w.buf.length + d.length - 14 > w.n)) {
+      w.stray++;
+      return;
+    }
     const a = [...d.slice(8, 12)], data = [...d.slice(12, d.length - 2)];
     const bases = w.fromL ? w.fromL : [w.l], fits2 = bases.some((L3) => {
       const want = replyBytes(L3 + w.buf.length), plain3 = addrBytes(L3 + w.buf.length);
@@ -37435,13 +37440,16 @@ html.os-darwin.native-menu #menubar .mproj {
     w.buf.push(...data);
     if (w.buf.length >= w.n) w.done();
   }
-  function askRq(msg, l, n, ms, loose) {
+  function askRq(msg, l, n, ms, loose, verified) {
     return new Promise((res) => {
       const w = {
         kind: "rq",
         l,
         n,
         loose,
+        verified,
+        dev: msg[2],
+        model: msg[6],
         buf: [],
         stray: 0,
         done: () => {
@@ -37459,23 +37467,41 @@ html.os-darwin.native-menu #menubar .mproj {
   var pause = (ms) => new Promise((r) => setTimeout(r, ms));
   var chain = Promise.resolve();
   var serial = (fn) => chain = chain.then(() => zxFlush()).then(fn, fn);
-  function zxRead(l, n, ms = 450, loose = false) {
-    return serial(async () => {
+  function readRq(l, n, ms, loose, verified) {
+    const run2 = async () => {
       if (!ZX.inp) return void 0;
+      const input = ZX.inp, output = ZX.out, portModel = modelOfName(output?.name), portHardware = portModel === "107" ? "101" : portModel;
+      const exactPair = () => output && input && ZX.out === output && ZX.inp === input && input.state === "connected" && output.state === "connected" && input.name === output.name && portHardware === devHw() && [...ZX.access.inputs.values()].filter((i) => i.name === input.name && i.state === "connected").length === 1 && [...ZX.access.outputs.values()].filter((o) => o.name === output.name && o.state === "connected").length === 1 && !ZX.q.size && !ZX.timer;
+      if (verified && !exactPair()) return null;
       for (let tries = 0; tries < 3; tries++) {
         const guess = !known() && tries === 2 ? MODELS.find((m) => m !== modelId()) : 0;
         if (tries === 2 && !guess) break;
         const msg = rq1(l, n);
         if (guess) msg[6] = guess;
-        const r = await askRq(msg, l, n, ms, loose);
+        const sent = ZX.sent;
+        const r = await askRq(msg, l, n, ms, loose, verified);
+        if (verified && (!exactPair() || ZX.sent !== sent + 1)) return null;
         if (!r.buf.length && !r.stray) continue;
         await pause(SETTLE);
+        if (verified && (!exactPair() || ZX.sent !== sent + 1)) return null;
         const ok = r.buf.length === n || loose && r.buf.length;
         if (ok && bankBTrack(l) >= 0) ZX.bankOk.add(bankBTrack(l));
         return ok ? r.buf : null;
       }
       return void 0;
-    });
+    };
+    return verified ? chain = chain.then(run2, run2) : serial(run2);
+  }
+  function zxRead(l, n, ms = 450, loose = false) {
+    return readRq(l, n, ms, loose, false);
+  }
+  function zxReadVerified(l, n, ms = 450) {
+    if (!Number.isSafeInteger(l) || l < 0 || !Number.isSafeInteger(n) || n < 1 || n > 128) return Promise.resolve(null);
+    return readRq(l, n, ms, false, true);
+  }
+  function zxVerifiedScope() {
+    const { inp, out: out2, writeEpoch } = ZX, device = DEV;
+    return () => !!inp && !!out2 && ZX.inp === inp && ZX.out === out2 && DEV === device && ZX.writeEpoch === writeEpoch && !ZX.q.size && !ZX.timer;
   }
   async function zxReadIn(l, n) {
     const from = l - (l & 127), at2 = l & 127;
@@ -44734,6 +44760,8 @@ html.os-darwin.native-menu #menubar .mproj {
     MOTION_LANES: () => MOTION_LANES,
     MOTION_NONE: () => MOTION_NONE,
     MOTION_PER_STEP: () => MOTION_PER_STEP,
+    auditSceneSpatialKnobs: () => auditSceneSpatialKnobs,
+    auditSpatialKnobs: () => auditSpatialKnobs,
     decodeMotion: () => decodeMotion,
     encodeMotion: () => encodeMotion,
     motionAddr: () => motionAddr,
@@ -44768,19 +44796,100 @@ html.os-darwin.native-menu #menubar .mproj {
       return v;
     });
   }
+  function verifiedMotion(bytes) {
+    if (!Array.isArray(bytes) || bytes.length !== 16 || bytes.some((v) => !Number.isInteger(v) || v < 0 || v > 15))
+      return null;
+    for (let i = 0; i < 16; i += 2) {
+      const value = bytes[i] << 4 | bytes[i + 1];
+      if (value > 127 && value !== 255) return null;
+    }
+    return decodeMotion(bytes);
+  }
+  var validClip = (t, k2) => Number.isInteger(t) && DEVS[DEV].tracks.includes(t) && Number.isInteger(k2) && k2 >= 0 && k2 < 16;
   async function clipSteps2(t, k2) {
-    const r = await zxRead(paramAddr(t, k2), 3, 600, true);
-    return decodeParams(Array.isArray(r) ? r : null);
+    if (!validClip(t, k2)) return null;
+    const r = await zxReadVerified(paramAddr(t, k2), 3, 600);
+    return Array.isArray(r) && r.length === 3 && r.every((v) => Number.isInteger(v) && v >= 0 && v <= 15) ? decodeParams(r) : null;
   }
   async function readMotion(t, k2, lane, steps2, onStep) {
-    const out2 = [];
+    if (!validClip(t, k2) || !Number.isInteger(lane) || lane < 0 || lane >= MOTION_LANES.length || !Number.isInteger(steps2) || steps2 < 1 || steps2 > 128)
+      return null;
+    const out2 = [], scope = zxVerifiedScope();
     for (let s = 0; s < steps2; s++) {
-      const b = await zxRead(motionAddr(t, k2, s, lane), 16, 300, true);
-      if (!Array.isArray(b) && s === 0) return null;
-      out2.push(...decodeMotion(Array.isArray(b) ? b : null));
+      if (!scope()) return null;
+      const values = verifiedMotion(await zxReadVerified(motionAddr(t, k2, s, lane), 16, 300));
+      if (!values || !scope()) return null;
+      out2.push(...values);
       if (onStep) onStep(s + 1, steps2);
     }
-    return out2;
+    return scope() ? out2 : null;
+  }
+  async function auditSpatialKnobs(t, k2, onStep, cancelled) {
+    if (cancelled?.()) return { status: "unknown", steps: null, counts: null };
+    const scope = zxVerifiedScope();
+    const before = await clipSteps2(t, k2);
+    if (!before || !scope()) return { status: "unknown", steps: null, counts: null };
+    const counts = [0, 0, 0];
+    const unknown = () => ({ status: "unknown", steps: before.steps, counts: null });
+    for (let s = 0; s < before.steps; s++) {
+      if (cancelled?.() || !scope()) return unknown();
+      const grouped = await zxReadVerified(motionAddr(t, k2, s, 0), 48, 300);
+      for (let lane = 0; lane < 3; lane++) {
+        if (cancelled?.() || !scope()) return unknown();
+        const values = Array.isArray(grouped) && grouped.length === 48 && verifiedMotion(grouped.slice(lane * 16, (lane + 1) * 16)) || verifiedMotion(await zxReadVerified(motionAddr(t, k2, s, lane), 16, 300));
+        if (!values) return unknown();
+        counts[lane] += values.filter((v) => v >= 0).length;
+      }
+      onStep?.(s + 1, before.steps);
+    }
+    const after2 = await clipSteps2(t, k2);
+    if (cancelled?.() || !scope() || !after2 || before.size !== after2.size || before.steps !== after2.steps)
+      return unknown();
+    return { status: counts.some(Boolean) ? "motion" : "empty-active-steps", steps: before.steps, counts };
+  }
+  async function scenePicks(first, count, tracks3, scope, cancelled) {
+    const picks = [];
+    for (const track of tracks3) {
+      const clips = [];
+      for (let i = 0; i < count; ) {
+        if (!scope() || cancelled?.()) return null;
+        const address = sceneClipAddr(track, first + i), n = Math.min(128 - address % 128, count - i);
+        const bytes = await zxReadVerified(address, n, 600);
+        if (!Array.isArray(bytes) || bytes.length !== n || bytes.some((v) => !Number.isInteger(v) || v < 0 || v > 16))
+          return null;
+        clips.push(...bytes);
+        i += n;
+      }
+      picks.push({ track, clips });
+    }
+    return scope() && !cancelled?.() ? picks : null;
+  }
+  async function auditSceneSpatialKnobs(first, count, onClip2, cancelled) {
+    const unknown = (clips2) => ({ status: "unknown", first, count, clips: clips2 });
+    if (!Number.isInteger(first) || !Number.isInteger(count) || first < 0 || count < 1 || first + count > SCENES)
+      return unknown([]);
+    const scope = zxVerifiedScope(), tracks3 = [...DEVS[DEV].tracks];
+    const project = await zxReadVerified(lin(268435456), 16, 600);
+    if (!Array.isArray(project) || project.length !== 16 || !scope() || cancelled?.()) return unknown([]);
+    const before = await scenePicks(first, count, tracks3, scope, cancelled);
+    if (!before) return unknown([]);
+    const unique = before.flatMap(
+      ({ track, clips: clips2 }) => [...new Set(clips2.filter(Boolean))].map((clip) => ({ track, clip: clip - 1 }))
+    );
+    const clips = [];
+    if (!unique.length) return unknown(clips);
+    for (const item of unique) {
+      if (!scope() || cancelled?.()) return unknown(clips);
+      onClip2?.(clips.length, unique.length, item);
+      if (cancelled?.() || !scope()) return unknown(clips);
+      const result = await auditSpatialKnobs(item.track, item.clip, null, cancelled);
+      clips.push({ ...item, ...result });
+    }
+    const after2 = await scenePicks(first, count, tracks3, scope, cancelled);
+    const projectAfter = !cancelled?.() && scope() ? await zxReadVerified(lin(268435456), 16, 600) : null;
+    if (!after2 || !scope() || !Array.isArray(projectAfter) || projectAfter.length !== 16 || project.some((v, i) => v !== projectAfter[i]) || JSON.stringify(after2) !== JSON.stringify(before) || clips.some((c) => c.status === "unknown"))
+      return unknown(clips);
+    return { status: clips.some((c) => c.status === "motion") ? "motion" : "empty-active-steps", first, count, clips };
   }
   async function writeMotion(t, k2, lane, vals, onStep, cancelled) {
     const steps2 = Math.ceil(vals.length / MOTION_PER_STEP);
@@ -44835,20 +44944,38 @@ html.os-darwin.native-menu #menubar .mproj {
       out2.scrollTop = out2.scrollHeight;
     };
     const where2 = () => "track " + devNum(+trk.value) + " clip " + (+clip.value + 1);
-    let busy6 = false;
-    const run2 = async (job2) => {
+    let busy6 = false, auditCancelled = false;
+    const firstScene2 = el("input", { type: "number", min: 1, max: 128, value: 1, "aria-label": "First scene number" }), sceneCount = el("input", { type: "number", min: 1, max: 128, value: 1, "aria-label": "Scene count" });
+    const cancelAudit = el(
+      "button",
+      {
+        type: "button",
+        class: "btn",
+        disabled: true,
+        onclick: () => {
+          auditCancelled = true;
+          status3.textContent = "Cancelling after the current read…";
+        }
+      },
+      "Cancel audit"
+    );
+    const run2 = async (job2, needsClip = true, canCancel = false) => {
       if (busy6) return;
       busy6 = true;
-      btns.forEach((b) => b.disabled = true);
+      auditCancelled = false;
+      cancelAudit.disabled = !canCancel;
+      [...btns, trk, clip, lane, firstScene2, sceneCount].forEach((b) => b.disabled = true);
       try {
         if (!await zxConnect()) return toast("The " + name3 + " is not connected (or MIDI with SysEx is not allowed)");
+        if (!needsClip) return await job2();
         const t = +trk.value, k2 = +clip.value;
         const p = await clipSteps2(t, k2);
-        if (!p) return say("", where2() + ": the " + name3 + " did not answer for that clip.");
+        if (!p) return say("", where2() + ": unknown clip step settings; no operation performed.");
         await job2(t, k2, p.steps);
       } finally {
         busy6 = false;
-        btns.forEach((b) => b.disabled = false);
+        cancelAudit.disabled = true;
+        [...btns, trk, clip, lane, firstScene2, sceneCount].forEach((b) => b.disabled = false);
         status3.textContent = "";
       }
     };
@@ -44864,11 +44991,70 @@ html.os-darwin.native-menu #menubar .mproj {
             const v = await readMotion(t, k2, l, n, (d, of) => {
               status3.textContent = "Reading " + MOTION_LANES[l] + "… step " + d + " of " + of;
             });
-            say("  " + MOTION_LANES[l] + ": " + (v ? motionSummary(v) : "did not answer"));
+            say(
+              "  " + MOTION_LANES[l] + ": " + (v ? motionSummary(v) + (n < steps2 ? " (partial range only)" : "") : "unknown: incomplete or invalid read")
+            );
           }
         })
       },
       "Read every lane"
+    );
+    const audit = el(
+      "button",
+      {
+        type: "button",
+        class: "btn",
+        onclick: () => run2(
+          async (t, k2) => {
+            const result = await auditSpatialKnobs(
+              t,
+              k2,
+              (done3, total) => {
+                status3.textContent = "Auditing FILTER/MOD/FX… step " + done3 + " of " + total;
+              },
+              () => auditCancelled
+            );
+            say(
+              "",
+              "Spatial motion audit: " + where2() + ": " + (result.status === "unknown" ? "unknown — do not reassign knobs" : result.status === "motion" ? result.steps + " active steps; recorded values FILTER/MOD/FX: " + result.counts.join("/") + " — preserve assignments" : result.steps + " active steps, no recorded FILTER/MOD/FX motion — hardware isolation still unverified")
+            );
+          },
+          true,
+          true
+        )
+      },
+      "Audit XYZ motion (read only)"
+    );
+    const auditScenes = el(
+      "button",
+      {
+        type: "button",
+        class: "btn",
+        onclick: () => run2(
+          async () => {
+            const first = Number(firstScene2.value) - 1, count = Number(sceneCount.value);
+            const result = await auditSceneSpatialKnobs(
+              first,
+              count,
+              (done3, total, item) => {
+                status3.textContent = "Auditing clip " + (done3 + 1) + "/" + total + ", track " + devNum(item.track) + " clip " + (item.clip + 1);
+              },
+              () => auditCancelled
+            );
+            say(
+              "",
+              result.status === "unknown" ? "Scene-range audit unknown or cancelled — do not reassign any knobs" : "Scene-range audit " + sceneName(first) + " through " + sceneName(first + count - 1) + ": " + result.clips.length + " unique clips, " + result.status + " — hardware isolation still unverified"
+            );
+            for (const item of result.clips)
+              say(
+                "  track " + devNum(item.track) + " clip " + (item.clip + 1) + ": " + item.status + (item.counts ? " FILTER/MOD/FX values " + item.counts.join("/") : "")
+              );
+          },
+          false,
+          true
+        )
+      },
+      "Audit scene range (read only)"
     );
     const write2 = el(
       "button",
@@ -44878,12 +45064,17 @@ html.os-darwin.native-menu #menubar .mproj {
         onclick: () => run2(async (t, k2, steps2) => {
           const l = +lane.value, ln = MOTION_LANES[l];
           const before = await readMotion(t, k2, l, steps2);
+          if (!before) return say("", "Unknown lane: incomplete or invalid read; no write performed.");
           if (!await askDlg({
             title: "Write the test shape?",
             text: "Lane " + ln + " of " + where2() + " gets a slow move from 0 up to 127 and back across the clip (" + steps2 + " steps). Only this lane is written; the notes and the other lanes stay. " + (before && before.some((v) => v >= 0) ? "It holds motion now (" + motionSummary(before) + "), which is replaced." : "It holds no motion now."),
             ok: "Write"
           }))
             return;
+          const again = await clipSteps2(t, k2);
+          const current2 = again?.steps === steps2 ? await readMotion(t, k2, l, steps2) : null;
+          if (!current2 || current2.some((v, i) => v !== before[i]))
+            return say("", "Lane or clip changed during confirmation; no write performed.");
           const shape = testShape(steps2);
           const ok = await writeSession(
             "Writing the test shape to " + where2() + ", " + ln,
@@ -44915,12 +45106,18 @@ html.os-darwin.native-menu #menubar .mproj {
         class: "btn",
         onclick: () => run2(async (t, k2, steps2) => {
           const l = +lane.value, ln = MOTION_LANES[l];
+          const before = await readMotion(t, k2, l, steps2);
+          if (!before) return say("", "Unknown lane: incomplete or invalid read; no clear performed.");
           if (!await askDlg({
             title: "Clear the lane?",
             text: "Lane " + ln + " of " + where2() + " loses all its motion.",
             ok: "Clear"
           }))
             return;
+          const again = await clipSteps2(t, k2);
+          const current2 = again?.steps === steps2 ? await readMotion(t, k2, l, steps2) : null;
+          if (!current2 || current2.some((v, i) => v !== before[i]))
+            return say("", "Lane or clip changed during confirmation; no clear performed.");
           const ok = await writeSession(
             "Clearing " + ln + " of " + where2(),
             (ui) => writeMotion(
@@ -44956,7 +45153,7 @@ html.os-darwin.native-menu #menubar .mproj {
       },
       "Copy results"
     );
-    const btns = [readAll, write2, clear];
+    const btns = [readAll, audit, auditScenes, write2, clear];
     const close3 = () => !busy6 && ov.remove();
     const heard3 = el(
       "select",
@@ -45023,8 +45220,13 @@ html.os-darwin.native-menu #menubar .mproj {
         step2(
           2,
           "Look first (read only)",
-          "Press Read every lane. It lists which lanes of that clip already hold knob moves (FILTER, MOD, FX, SOUND, then Lane 5 to 8). Nothing is changed. If it says the " + name3 + " did not answer, check the track and clip, and that the " + name3 + " is connected.",
-          row2(readAll)
+          "Press Read every lane. It lists which lanes of that clip already hold knob moves (FILTER, MOD, FX, SOUND, then Lane 5 to 8). Nothing is changed. If it says the " + name3 + " did not answer, check the track and clip, and that the " + name3 + " is connected. Audit XYZ motion checks every active step of the three spatial knobs without changing any settings. An empty result does not verify physical knob assignments or CC transmission.",
+          row2(readAll, audit, cancelAudit),
+          row2(
+            el("label", {}, "First scene (1–128)", firstScene2),
+            el("label", {}, "Number of scenes", sceneCount),
+            auditScenes
+          )
         ),
         step2(
           3,
