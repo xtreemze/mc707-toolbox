@@ -9,7 +9,7 @@
 // Owns: ZX (the SysEx link: ports, queue, status).
 // Reads: MIDI, DEV.
 import { MIDI } from '../services/midi.js';
-import { DEV, devHw, devNum } from '../core/device.js';
+import { DEV, devHw, devNum, modelOfName } from '../core/device.js';
 
 /* ---- addresses: four 7-bit bytes on the wire, plain (linear) numbers in the code ---- */
 /** A packed address (as Roland writes it, 0x30000000) as a linear byte number. */
@@ -97,6 +97,7 @@ export const ZX = {
   q: new Map() /* pending writes by address, newest wins */,
   timer: 0,
   sent: 0,
+  writeEpoch: 0 /* invalidate read-only audit snapshots on a local write */,
   wait: null /* the read waiting for its reply */,
   onState: null,
   log: [] /* the last messages, for the editor's details view */,
@@ -175,6 +176,7 @@ const PACE = 6,
 export function zxWrite(l, data) {
   const b = bankBTrack(l);
   if (b >= 0 && !ZX.bankOk.has(b)) return;
+  ZX.writeEpoch++;
   ZX.q.delete(l);
   ZX.q.set(l, data);
   if (!ZX.timer) ZX.timer = setTimeout(pump, 0);
@@ -235,6 +237,22 @@ function onIn(e) {
   if (d[1] === 0x7e && d[3] === 0x06 && d[4] === 0x02 && w.kind === 'id') return w.done([...d]);
   if (d[1] !== 0x41 || d[7] !== 0x12 || w.kind !== 'rq') return;
   if (!MODELS.includes(d[6])) return;
+  if (
+    w.verified &&
+    (d.length < 15 ||
+      d[d.length - 1] !== 0xf7 ||
+      d[2] !== w.dev ||
+      d[3] !== 0 ||
+      d[4] !== 0 ||
+      d[5] !== 0 ||
+      d[6] !== w.model ||
+      d.slice(8, -1).some(b => b > 127) ||
+      checksum([...d.slice(8, -1)]) !== 0 ||
+      w.buf.length + d.length - 14 > w.n)
+  ) {
+    w.stray++;
+    return;
+  }
   const a = [...d.slice(8, 12)],
     data = [...d.slice(12, d.length - 2)];
   /* a reply can come in more than one packet: each must carry the address where the last one ended.
@@ -273,13 +291,16 @@ function onIn(e) {
   if (w.buf.length >= w.n) w.done();
 }
 /* send a request and gather its reply: {buf, stray} once n bytes are in, or whatever came by the timeout */
-function askRq(msg, l, n, ms, loose) {
+function askRq(msg, l, n, ms, loose, verified) {
   return new Promise(res => {
     const w = {
       kind: 'rq',
       l,
       n,
       loose,
+      verified,
+      dev: msg[2],
+      model: msg[6],
       buf: [],
       stray: 0,
       done: () => {
@@ -324,25 +345,73 @@ const serial = fn => (chain = chain.then(() => zxFlush()).then(fn, fn));
  * mapped yet), and a shorter reply than asked for is returned as it came.
  * @returns {Promise<number[]|null|undefined>}
  */
-export function zxRead(l, n, ms = 450, loose = false) {
-  return serial(async () => {
+function readRq(l, n, ms, loose, verified) {
+  const run = async () => {
     if (!ZX.inp) return undefined;
+    const input = ZX.inp,
+      output = ZX.out,
+      portModel = modelOfName(output?.name),
+      portHardware = portModel === '107' ? '101' : portModel;
+    const exactPair = () =>
+      output &&
+      input &&
+      ZX.out === output &&
+      ZX.inp === input &&
+      input.state === 'connected' &&
+      output.state === 'connected' &&
+      input.name === output.name &&
+      portHardware === devHw() &&
+      [...ZX.access.inputs.values()].filter(i => i.name === input.name && i.state === 'connected').length === 1 &&
+      [...ZX.access.outputs.values()].filter(o => o.name === output.name && o.state === 'connected').length === 1 &&
+      !ZX.q.size &&
+      !ZX.timer;
+    if (verified && !exactPair()) return null;
     for (let tries = 0; tries < 3; tries++) {
       /* the last try, while the model byte is still unknown, asks with the other model's byte */
       const guess = !known() && tries === 2 ? MODELS.find(m => m !== modelId()) : 0;
       if (tries === 2 && !guess) break;
       const msg = rq1(l, n);
       if (guess) msg[6] = guess;
-      const r = await askRq(msg, l, n, ms, loose);
+      const sent = ZX.sent;
+      const r = await askRq(msg, l, n, ms, loose, verified);
+      if (verified && (!exactPair() || ZX.sent !== sent + 1)) return null;
       if (!r.buf.length && !r.stray) continue;
       await pause(SETTLE);
+      if (verified && (!exactPair() || ZX.sent !== sent + 1)) return null;
       const ok = r.buf.length === n || (loose && r.buf.length);
       /* an MC-107 track 5-8 that answers at the MC-707's address can be written to */
       if (ok && bankBTrack(l) >= 0) ZX.bankOk.add(bankBTrack(l));
       return ok ? r.buf : null;
     }
     return undefined;
-  });
+  };
+  // Verified audits never flush a pending write queue themselves. Refuse an
+  // ambiguous device or concurrent write instead of claiming a safe state.
+  return verified ? (chain = chain.then(run, run)) : serial(run);
+}
+export function zxRead(l, n, ms = 450, loose = false) {
+  return readRq(l, n, ms, loose, false);
+}
+/** An exact, complete, checksum-verified reply for decisions that must not
+ * mistake an unknown hardware state for an empty or safe state. Never loose. */
+export function zxReadVerified(l, n, ms = 450) {
+  if (!Number.isSafeInteger(l) || l < 0 || !Number.isSafeInteger(n) || n < 1 || n > 128) return Promise.resolve(null);
+  return readRq(l, n, ms, false, true);
+}
+/** A scoped check for the same selected device and no local writes during
+ * an audit. External edits are not observable; finish with transport stopped. */
+export function zxVerifiedScope() {
+  const { inp, out, writeEpoch } = ZX,
+    device = DEV;
+  return () =>
+    !!inp &&
+    !!out &&
+    ZX.inp === inp &&
+    ZX.out === out &&
+    DEV === device &&
+    ZX.writeEpoch === writeEpoch &&
+    !ZX.q.size &&
+    !ZX.timer;
 }
 /**
  * Read n bytes at l from the 128-byte block that holds them: a loose read of the whole block, as the

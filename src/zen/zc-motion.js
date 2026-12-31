@@ -4,16 +4,17 @@
 // Locriana (github.com/Locriana/mctools_sidechain, MIT licence), whose sidechain tool writes a volume
 // dip there on every kick.
 //
-// For now only the Motion test (Help › For developers) uses it: read which lanes of a clip hold motion,
-// write a slow test shape into one lane, or clear a lane, to find which lane moves what on your MC-707.
+// Motion test (Help › For developers): read lanes and audit XYZ across live scene ranges without writes;
+// the separately confirmed shape/clear test helps identify which lane moves what on your MC-707.
 //
 // Reads: S, DEV.
 import { el, toast } from '../core/dom.js';
 import { S } from '../core/state.js';
 import { DEVS, DEV, devNum } from '../core/device.js';
 import { askDlg } from '../ui/dialogs.js';
-import { devTrack, lin, zxConnect, zxFlush, zxRead, zxWrite } from './zc-sysex.js';
+import { devTrack, lin, zxConnect, zxFlush, zxReadVerified, zxVerifiedScope, zxWrite } from './zc-sysex.js';
 import { clipPacked, decodeParams, paramAddr, writeSession } from './zc-seq.js';
+import { SCENES, sceneClipAddr, sceneName } from './zc-scenes.js';
 
 /** The lanes, by index. */
 export const MOTION_LANES = ['FILTER', 'MOD', 'FX', 'SOUND (C4)', 'Lane 5', 'Lane 6', 'Lane 7', 'Lane 8'];
@@ -51,25 +52,144 @@ export function motionThin(vals) {
   });
 }
 
-/* the clip's step settings, or null */
+/* A complete exact reply, or unknown. Do not mask malformed nibble bytes
+ * or treat a reserved value as the documented FF no-motion marker. */
+function verifiedMotion(bytes) {
+  if (!Array.isArray(bytes) || bytes.length !== 16 || bytes.some(v => !Number.isInteger(v) || v < 0 || v > 15))
+    return null;
+  for (let i = 0; i < 16; i += 2) {
+    const value = (bytes[i] << 4) | bytes[i + 1];
+    if (value > 127 && value !== 255) return null;
+  }
+  return decodeMotion(bytes);
+}
+const validClip = (t, k) =>
+  Number.isInteger(t) && DEVS[DEV].tracks.includes(t) && Number.isInteger(k) && k >= 0 && k < 16;
+/* the clip's exact step settings, or unknown */
 async function clipSteps(t, k) {
-  const r = await zxRead(paramAddr(t, k), 3, 600, true);
-  return decodeParams(Array.isArray(r) ? r : null);
+  if (!validClip(t, k)) return null;
+  const r = await zxReadVerified(paramAddr(t, k), 3, 600);
+  return Array.isArray(r) && r.length === 3 && r.every(v => Number.isInteger(v) && v >= 0 && v <= 15)
+    ? decodeParams(r)
+    : null;
 }
 /**
  * Read lane `lane` of clip k (read-only), the first `steps` steps.
- * @returns {Promise<number[]|null>} steps × 8 values, or null when the MC-707 did not answer
+ * Any missing, partial, wrong-address or invalid step invalidates the result.
+ * @returns {Promise<number[]|null>} steps × 8 values, or null when not completely verified.
  */
 export async function readMotion(t, k, lane, steps, onStep) {
-  const out = [];
+  if (
+    !validClip(t, k) ||
+    !Number.isInteger(lane) ||
+    lane < 0 ||
+    lane >= MOTION_LANES.length ||
+    !Number.isInteger(steps) ||
+    steps < 1 ||
+    steps > 128
+  )
+    return null;
+  const out = [],
+    scope = zxVerifiedScope();
   for (let s = 0; s < steps; s++) {
-    const b = await zxRead(motionAddr(t, k, s, lane), 16, 300, true);
-    if (!Array.isArray(b) && s === 0) return null;
-    out.push(...decodeMotion(Array.isArray(b) ? b : null));
+    if (!scope()) return null;
+    const values = verifiedMotion(await zxReadVerified(motionAddr(t, k, s, lane), 16, 300));
+    if (!values || !scope()) return null;
+    out.push(...values);
     if (onStep) onStep(s + 1, steps);
   }
-  return out;
+  return scope() ? out : null;
 }
+/** Inspect all active steps of FILTER/MOD/FX without any writes. A grouped
+ * 48-byte read saves round trips; fall back only to independently exact lanes.
+ * A changed step length or incomplete response cannot certify an empty clip. */
+export async function auditSpatialKnobs(t, k, onStep, cancelled) {
+  if (cancelled?.()) return { status: 'unknown', steps: null, counts: null };
+  const scope = zxVerifiedScope();
+  const before = await clipSteps(t, k);
+  if (!before || !scope()) return { status: 'unknown', steps: null, counts: null };
+  const counts = [0, 0, 0];
+  const unknown = () => ({ status: 'unknown', steps: before.steps, counts: null });
+  for (let s = 0; s < before.steps; s++) {
+    if (cancelled?.() || !scope()) return unknown();
+    const grouped = await zxReadVerified(motionAddr(t, k, s, 0), 48, 300);
+    for (let lane = 0; lane < 3; lane++) {
+      if (cancelled?.() || !scope()) return unknown();
+      const values =
+        (Array.isArray(grouped) &&
+          grouped.length === 48 &&
+          verifiedMotion(grouped.slice(lane * 16, (lane + 1) * 16))) ||
+        verifiedMotion(await zxReadVerified(motionAddr(t, k, s, lane), 16, 300));
+      if (!values) return unknown();
+      counts[lane] += values.filter(v => v >= 0).length;
+    }
+    onStep?.(s + 1, before.steps);
+  }
+  const after = await clipSteps(t, k);
+  if (cancelled?.() || !scope() || !after || before.size !== after.size || before.steps !== after.steps)
+    return unknown();
+  return { status: counts.some(Boolean) ? 'motion' : 'empty-active-steps', steps: before.steps, counts };
+}
+/** Read the selected scene assignments, using exact page-bounded replies. */
+async function scenePicks(first, count, tracks, scope, cancelled) {
+  const picks = [];
+  for (const track of tracks) {
+    const clips = [];
+    for (let i = 0; i < count;) {
+      if (!scope() || cancelled?.()) return null;
+      const address = sceneClipAddr(track, first + i),
+        n = Math.min(128 - (address % 128), count - i);
+      const bytes = await zxReadVerified(address, n, 600);
+      if (!Array.isArray(bytes) || bytes.length !== n || bytes.some(v => !Number.isInteger(v) || v < 0 || v > 16))
+        return null;
+      clips.push(...bytes);
+      i += n;
+    }
+    picks.push({ track, clips });
+  }
+  return scope() && !cancelled?.() ? picks : null;
+}
+/** Audit unique clips referenced by a bounded live scene range; repeated
+ * motifs are inspected once. Re-read mappings after the audit, do not claim
+ * safety if the device, clip mappings or local writes changed in the meantime.
+ * This is a read-only snapshot, not permission to change knob assignments. */
+export async function auditSceneSpatialKnobs(first, count, onClip, cancelled) {
+  const unknown = clips => ({ status: 'unknown', first, count, clips });
+  if (!Number.isInteger(first) || !Number.isInteger(count) || first < 0 || count < 1 || first + count > SCENES)
+    return unknown([]);
+  const scope = zxVerifiedScope(),
+    tracks = [...DEVS[DEV].tracks];
+  const project = await zxReadVerified(lin(0x10000000), 16, 600);
+  if (!Array.isArray(project) || project.length !== 16 || !scope() || cancelled?.()) return unknown([]);
+  const before = await scenePicks(first, count, tracks, scope, cancelled);
+  if (!before) return unknown([]);
+  const unique = before.flatMap(({ track, clips }) =>
+    [...new Set(clips.filter(Boolean))].map(clip => ({ track, clip: clip - 1 }))
+  );
+  const clips = [];
+  if (!unique.length) return unknown(clips);
+  for (const item of unique) {
+    if (!scope() || cancelled?.()) return unknown(clips);
+    onClip?.(clips.length, unique.length, item);
+    if (cancelled?.() || !scope()) return unknown(clips);
+    const result = await auditSpatialKnobs(item.track, item.clip, null, cancelled);
+    clips.push({ ...item, ...result });
+  }
+  const after = await scenePicks(first, count, tracks, scope, cancelled);
+  const projectAfter = !cancelled?.() && scope() ? await zxReadVerified(lin(0x10000000), 16, 600) : null;
+  if (
+    !after ||
+    !scope() ||
+    !Array.isArray(projectAfter) ||
+    projectAfter.length !== 16 ||
+    project.some((v, i) => v !== projectAfter[i]) ||
+    JSON.stringify(after) !== JSON.stringify(before) ||
+    clips.some(c => c.status === 'unknown')
+  )
+    return unknown(clips);
+  return { status: clips.some(c => c.status === 'motion') ? 'motion' : 'empty-active-steps', first, count, clips };
+}
+
 /** Write lane `lane` of clip k: vals is steps × 8 values (-1: no change). */
 export async function writeMotion(t, k, lane, vals, onStep, cancelled) {
   const steps = Math.ceil(vals.length / MOTION_PER_STEP);
@@ -141,23 +261,43 @@ export function motionTestOpen() {
     out.scrollTop = out.scrollHeight;
   };
   const where = () => 'track ' + devNum(+trk.value) + ' clip ' + (+clip.value + 1);
-  let busy = false;
+  let busy = false,
+    auditCancelled = false;
+  const firstScene = el('input', { type: 'number', min: 1, max: 128, value: 1, 'aria-label': 'First scene number' }),
+    sceneCount = el('input', { type: 'number', min: 1, max: 128, value: 1, 'aria-label': 'Scene count' });
+  const cancelAudit = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn',
+      disabled: true,
+      onclick: () => {
+        auditCancelled = true;
+        status.textContent = 'Cancelling after the current read…';
+      }
+    },
+    'Cancel audit'
+  );
   /* run job with the buttons off, after checking the connection and the clip */
-  const run = async job => {
+  const run = async (job, needsClip = true, canCancel = false) => {
     if (busy) return;
     /* busy from the first click (the connection and the clip read take a moment: a second click waits) */
     busy = true;
-    btns.forEach(b => (b.disabled = true));
+    auditCancelled = false;
+    cancelAudit.disabled = !canCancel;
+    [...btns, trk, clip, lane, firstScene, sceneCount].forEach(b => (b.disabled = true));
     try {
       if (!(await zxConnect())) return toast('The ' + name + ' is not connected (or MIDI with SysEx is not allowed)');
+      if (!needsClip) return await job();
       const t = +trk.value,
         k = +clip.value;
       const p = await clipSteps(t, k);
-      if (!p) return say('', where() + ': the ' + name + ' did not answer for that clip.');
+      if (!p) return say('', where() + ': unknown clip step settings; no operation performed.');
       await job(t, k, p.steps);
     } finally {
       busy = false;
-      btns.forEach(b => (b.disabled = false));
+      cancelAudit.disabled = true;
+      [...btns, trk, clip, lane, firstScene, sceneCount].forEach(b => (b.disabled = false));
       status.textContent = '';
     }
   };
@@ -174,11 +314,113 @@ export function motionTestOpen() {
             const v = await readMotion(t, k, l, n, (d, of) => {
               status.textContent = 'Reading ' + MOTION_LANES[l] + '… step ' + d + ' of ' + of;
             });
-            say('  ' + MOTION_LANES[l] + ': ' + (v ? motionSummary(v) : 'did not answer'));
+            say(
+              '  ' +
+                MOTION_LANES[l] +
+                ': ' +
+                (v
+                  ? motionSummary(v) + (n < steps ? ' (partial range only)' : '')
+                  : 'unknown: incomplete or invalid read')
+            );
           }
         })
     },
     'Read every lane'
+  );
+  const audit = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn',
+      onclick: () =>
+        run(
+          async (t, k) => {
+            const result = await auditSpatialKnobs(
+              t,
+              k,
+              (done, total) => {
+                status.textContent = 'Auditing FILTER/MOD/FX… step ' + done + ' of ' + total;
+              },
+              () => auditCancelled
+            );
+            say(
+              '',
+              'Spatial motion audit: ' +
+                where() +
+                ': ' +
+                (result.status === 'unknown'
+                  ? 'unknown — do not reassign knobs'
+                  : result.status === 'motion'
+                    ? result.steps +
+                      ' active steps; recorded values FILTER/MOD/FX: ' +
+                      result.counts.join('/') +
+                      ' — preserve assignments'
+                    : result.steps +
+                      ' active steps, no recorded FILTER/MOD/FX motion — hardware isolation still unverified')
+            );
+          },
+          true,
+          true
+        )
+    },
+    'Audit XYZ motion (read only)'
+  );
+  const auditScenes = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn',
+      onclick: () =>
+        run(
+          async () => {
+            const first = Number(firstScene.value) - 1,
+              count = Number(sceneCount.value);
+            const result = await auditSceneSpatialKnobs(
+              first,
+              count,
+              (done, total, item) => {
+                status.textContent =
+                  'Auditing clip ' +
+                  (done + 1) +
+                  '/' +
+                  total +
+                  ', track ' +
+                  devNum(item.track) +
+                  ' clip ' +
+                  (item.clip + 1);
+              },
+              () => auditCancelled
+            );
+            say(
+              '',
+              result.status === 'unknown'
+                ? 'Scene-range audit unknown or cancelled — do not reassign any knobs'
+                : 'Scene-range audit ' +
+                    sceneName(first) +
+                    ' through ' +
+                    sceneName(first + count - 1) +
+                    ': ' +
+                    result.clips.length +
+                    ' unique clips, ' +
+                    result.status +
+                    ' — hardware isolation still unverified'
+            );
+            for (const item of result.clips)
+              say(
+                '  track ' +
+                  devNum(item.track) +
+                  ' clip ' +
+                  (item.clip + 1) +
+                  ': ' +
+                  item.status +
+                  (item.counts ? ' FILTER/MOD/FX values ' + item.counts.join('/') : '')
+              );
+          },
+          false,
+          true
+        )
+    },
+    'Audit scene range (read only)'
   );
   const write = el(
     'button',
@@ -190,6 +432,7 @@ export function motionTestOpen() {
           const l = +lane.value,
             ln = MOTION_LANES[l];
           const before = await readMotion(t, k, l, steps);
+          if (!before) return say('', 'Unknown lane: incomplete or invalid read; no write performed.');
           if (
             !(await askDlg({
               title: 'Write the test shape?',
@@ -208,6 +451,10 @@ export function motionTestOpen() {
             }))
           )
             return;
+          const again = await clipSteps(t, k);
+          const current = again?.steps === steps ? await readMotion(t, k, l, steps) : null;
+          if (!current || current.some((v, i) => v !== before[i]))
+            return say('', 'Lane or clip changed during confirmation; no write performed.');
           const shape = testShape(steps);
           const ok = await writeSession('Writing the test shape to ' + where() + ', ' + ln, ui =>
             writeMotion(
@@ -247,6 +494,8 @@ export function motionTestOpen() {
         run(async (t, k, steps) => {
           const l = +lane.value,
             ln = MOTION_LANES[l];
+          const before = await readMotion(t, k, l, steps);
+          if (!before) return say('', 'Unknown lane: incomplete or invalid read; no clear performed.');
           if (
             !(await askDlg({
               title: 'Clear the lane?',
@@ -255,6 +504,10 @@ export function motionTestOpen() {
             }))
           )
             return;
+          const again = await clipSteps(t, k);
+          const current = again?.steps === steps ? await readMotion(t, k, l, steps) : null;
+          if (!current || current.some((v, i) => v !== before[i]))
+            return say('', 'Lane or clip changed during confirmation; no clear performed.');
           const ok = await writeSession('Clearing ' + ln + ' of ' + where(), ui =>
             writeMotion(
               t,
@@ -289,7 +542,7 @@ export function motionTestOpen() {
     },
     'Copy results'
   );
-  const btns = [readAll, write, clear];
+  const btns = [readAll, audit, auditScenes, write, clear];
   const close = () => !busy && ov.remove();
   /* what was heard, noted into the results */
   const heard = el(
@@ -372,8 +625,13 @@ export function motionTestOpen() {
           name +
           ' did not answer, check the track and clip, and that the ' +
           name +
-          ' is connected.',
-        row(readAll)
+          ' is connected. Audit XYZ motion checks every active step of the three spatial knobs without changing any settings. An empty result does not verify physical knob assignments or CC transmission.',
+        row(readAll, audit, cancelAudit),
+        row(
+          el('label', {}, 'First scene (1–128)', firstScene),
+          el('label', {}, 'Number of scenes', sceneCount),
+          auditScenes
+        )
       ),
       step(
         3,
