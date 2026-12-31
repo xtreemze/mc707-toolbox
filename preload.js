@@ -1,6 +1,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('toolbox', {
   isApp: true,
+  openVst3Host: () => ipcRenderer.invoke('open-vst3-host'),
   // 'win32', 'darwin' (Mac) or 'linux', for the app's own wording
   platform: process.platform,
   saveDialog: (name) => ipcRenderer.invoke('save-dialog', name),

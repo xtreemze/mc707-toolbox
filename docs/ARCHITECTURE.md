@@ -476,6 +476,7 @@ access separately (`zc-sysex.js`), so the rest of the app never needs it.
 | `ui/transport-view.js` | The transport display: position, play state, and moving the playhead in Song Mode, the editor and the wizard. |  |
 | `ui/tutorial.js` | The tutorials: Basic setup (getting connected, the tracks), then one for each mode (Song, Scene, Live, Synth, the ZenCore editor and the Slime Lab), each on its own, from a page that lists them all. A tutorial goes page by page: what to do on the MC-707 (or MC-101), then what to do in the app, with buttons that open the place it talks about. Tick each step as you do it (each tutorial shows how far you are); Show me goes to the place a step talks about and points at it. From the start screen's foot, and Help (Basic setup, the mode you are in, or all of them). | localStorage 'mc707-tutorial-done' (the steps ticked) |
 | `ui/update-check.js` | Checking for a newer version: asks GitHub for the latest release and compares it with this one. Used by the start screen (once a session, quietly), Help › Check for updates and the About window. Nothing is sent but the request itself; without a connection it says it could not check. |  |
+| `ui/vst3-host.js` | The native VST3 host is optional and executes in a separate process, not in this renderer. |  |
 
 ### main.js (layer: app)
 

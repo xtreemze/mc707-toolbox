@@ -2,6 +2,7 @@
 // belongs to), and wiring the setup wizard's buttons.
 //
 // Reads: S, SU, STAGE, DEV.
+import { openVst3Host } from './vst3-host.js';
 import { songMixerOpen } from '../song/song-mixer.js';
 import { liveMixerOpen } from '../live/live-mixer.js';
 import { $, el, toast } from '../core/dom.js';
@@ -257,6 +258,7 @@ function initMenubar() {
         ['MIDI and Sound…', go('#bMidi')],
         ['Track MIDI Controls…', go('#bTrackCtl')],
         ['Audio Inputs…', go('#bAudSet')],
+        ['Native VST3 Effects…', openVst3Host],
         ['App Sounds (Hear the App in This Browser)', toggleAppSound, '', () => !!S.preview],
         0,
         [

@@ -1,6 +1,8 @@
 const { app, BrowserWindow, session, ipcMain, dialog, shell, Menu, powerSaveBlocker, screen } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const { createVst3Launcher } = require('./native-vst3-launcher.cjs');
+const vst3Host = createVst3Launcher({ python: process.env.TOOLBOX_VST3_PYTHON, host: process.env.TOOLBOX_VST3_HOST });
 
 let win = null;
 let closing = false;
@@ -323,6 +325,10 @@ ipcMain.on('keep-awake', (_e, on) => {
     powerSaveBlocker.stop(blocker);
     blocker = null;
   }
+});
+ipcMain.handle('open-vst3-host', event => {
+  if (!win || event.sender !== win.webContents) return { ok: false, error: 'Untrusted VST3 launcher.' };
+  return vst3Host.open();
 });
 ipcMain.handle('toggle-fullscreen', () => {
   if (!win) return false;

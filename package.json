@@ -28,6 +28,7 @@
     "files": [
       "main.js",
       "preload.js",
+      "native-vst3-launcher.cjs",
       "index.html",
       "package.json",
       "node_modules/lamejs/lame.min.js",
